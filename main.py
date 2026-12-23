@@ -1,9 +1,12 @@
-import os, uuid, json, math, random, shutil, subprocess, threading, time
+import os, uuid, json, math, random, shutil, subprocess, threading, time, re
 from pathlib import Path
 from typing import List, Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+import imageio_ffmpeg
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / 'jobs'
@@ -15,16 +18,44 @@ LOCK = threading.Lock()
 
 
 def run(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    command = list(cmd)
+    if command and command[0] == 'ffmpeg':
+        command[0] = FFMPEG
+    p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if p.returncode:
         raise RuntimeError(p.stderr[-2500:] or 'FFmpeg command failed')
     return p.stdout
 
 
 def probe(path):
-    raw = run(['ffprobe','-v','error','-show_entries','format=duration:stream=codec_type,width,height,r_frame_rate','-of','json',str(path)])
-    data=json.loads(raw); duration=float(data.get('format',{}).get('duration',0) or 0)
-    video=next((s for s in data.get('streams',[]) if s.get('codec_type')=='video'),{})
+    # imageio-ffmpeg ships a platform-matched FFmpeg binary, so this does not
+    # depend on a separate system ffprobe installation on the Render host.
+    p = subprocess.run(
+        [FFMPEG, '-hide_banner', '-i', str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
+    info = (p.stderr or '') + '\n' + (p.stdout or '')
+    duration_match = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', info)
+    if not duration_match:
+        raise RuntimeError(f"Could not read media duration for {Path(path).name}: {info[-1200:]}")
+    hours, minutes, seconds = duration_match.groups()
+    duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+    video_line = next(
+        (line for line in info.splitlines() if 'Stream #' in line and 'Video:' in line),
+        ''
+    )
+    video = {}
+    if video_line:
+        dimensions = re.search(r'\b(\d{2,5})x(\d{2,5})\b', video_line)
+        fps = re.search(r'(\d+(?:\.\d+)?)\s*fps', video_line)
+        if dimensions:
+            video['width'] = int(dimensions.group(1))
+            video['height'] = int(dimensions.group(2))
+        if fps:
+            video['fps'] = float(fps.group(1))
     return duration, video
 
 
@@ -42,7 +73,7 @@ def detect_beats(audio_path):
         pass
     import numpy as np
     # Lightweight spectral-flux fallback using ffmpeg-decoded mono PCM.
-    raw = subprocess.check_output(['ffmpeg','-v','error','-i',str(audio_path),'-ac','1','-ar','11025','-f','f32le','-'], stderr=subprocess.DEVNULL)
+    raw = subprocess.check_output([FFMPEG,'-v','error','-i',str(audio_path),'-ac','1','-ar','11025','-f','f32le','-'], stderr=subprocess.DEVNULL)
     y=np.frombuffer(raw,dtype=np.float32)
     hop=256; size=1024
     if len(y)<size*3: return 120.0, [0.0], 'fallback'
@@ -91,6 +122,16 @@ def render_job(job_id, clip_paths, music_path, aspect, quality, intensity):
         target_size=f'{base}:{base*16//9}' if aspect=='9:16' else (f'{base*16//9}:{base}' if aspect=='16:9' else f'{base}:{base}')
         preset='veryfast' if quality=='1080p' else 'fast'
         crf='20' if quality=='1080p' else '17'
+        encoder_check = subprocess.run(
+            [FFMPEG, '-hide_banner', '-encoders'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        encoder_list = (encoder_check.stdout or '') + (encoder_check.stderr or '')
+        if 'libx264' in encoder_list:
+            video_codec_args = ['-c:v', 'libx264', '-preset', preset, '-crf', crf]
+        else:
+            # Compatibility fallback for bundled builds without the x264 encoder.
+            video_codec_args = ['-c:v', 'mpeg4', '-q:v', '4']
         for idx,dur in enumerate(durations):
             src=clip_paths[idx%len(clip_paths)]; srcdur=meta[idx%len(meta)]
             # Strong downbeats get a tasteful 0.65x slow-motion treatment.
@@ -101,7 +142,7 @@ def render_job(job_id, clip_paths, music_path, aspect, quality, intensity):
             start=random.uniform(0,max_start) if max_start>0 else 0
             seg=work/f'seg_{idx:04d}.mp4'; segments.append(seg)
             vf=f"setpts=PTS/{speed},scale={target_size}:force_original_aspect_ratio=increase,crop={target_size},fps=30,tpad=stop_mode=clone:stop_duration={dur+0.5},trim=duration={dur},setpts=PTS-STARTPTS"
-            run(['ffmpeg','-y','-v','error','-ss',f'{start:.3f}','-i',str(src),'-an','-vf',vf,'-t',f'{dur:.3f}','-c:v','libx264','-preset',preset,'-crf',crf,'-pix_fmt','yuv420p',str(seg)])
+            run(['ffmpeg','-y','-v','error','-ss',f'{start:.3f}','-i',str(src),'-an','-vf',vf,'-t',f'{dur:.3f}',*video_codec_args,'-pix_fmt','yuv420p',str(seg)])
             job.update(progress=12+int(70*(idx+1)/total),message=f'Creating beat-synced clips {idx+1}/{total}…')
         concat=work/'concat.txt'
         concat.write_text('\n'.join("file '"+p.name+"'" for p in segments),encoding='utf-8')
@@ -120,7 +161,26 @@ def home():
 
 
 @app.get('/api/health')
-def health(): return {'ok':True,'ffmpeg':shutil.which('ffmpeg') is not None}
+def health():
+    try:
+        version_line = subprocess.run(
+            [FFMPEG, '-version'], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, check=True
+        ).stdout.splitlines()[0]
+        encoders = subprocess.run(
+            [FFMPEG, '-hide_banner', '-encoders'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, check=True
+        )
+        encoder_text = (encoders.stdout or '') + (encoders.stderr or '')
+        return {
+            'ok': True,
+            'ffmpeg': True,
+            'ffmpeg_version': version_line,
+            'h264_encoder': 'libx264' in encoder_text
+        }
+    except Exception as exc:
+        return {'ok': False, 'ffmpeg': False, 'error': str(exc)[:500]}
 
 @app.post('/api/create')
 async def create_job(background_tasks: BackgroundTasks, clips: List[UploadFile]=File(...), music: UploadFile=File(...), aspect: str=Form('9:16'), quality: str=Form('1080p'), intensity: str=Form('medium')):

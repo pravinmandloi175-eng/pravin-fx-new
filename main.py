@@ -60,17 +60,8 @@ def probe(path):
 
 
 def detect_beats(audio_path):
-    # librosa gives onset-strength beat tracking; fallback is an energy-flux detector.
-    try:
-        import librosa
-        y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
-        tempo, frames = librosa.beat.beat_track(y=y, sr=sr, units='frames')
-        times = librosa.frames_to_time(frames, sr=sr).tolist()
-        tempo = float(tempo[0] if hasattr(tempo, '__len__') else tempo)
-        if len(times) >= 4:
-            return tempo, times, 'librosa'
-    except Exception:
-        pass
+    # Lightweight spectral-flux beat tracking. NumPy is enough; avoiding
+    # librosa/numba keeps memory use lower on Render's small free instance.
     import numpy as np
     # Lightweight spectral-flux fallback using ffmpeg-decoded mono PCM.
     raw = subprocess.check_output([FFMPEG,'-v','error','-i',str(audio_path),'-ac','1','-ar','11025','-f','f32le','-'], stderr=subprocess.DEVNULL)

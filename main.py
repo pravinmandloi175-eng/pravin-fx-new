@@ -1,4 +1,4 @@
-import os, uuid, json, math, random, shutil, subprocess, threading, time, re
+import os, uuid, json, math, random, shutil, subprocess, threading, time, re, tempfile
 from pathlib import Path
 from typing import List, Optional
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
@@ -164,31 +164,113 @@ def health():
             text=True, check=True
         )
         encoder_text = (encoders.stdout or '') + (encoders.stderr or '')
+        h264 = 'libx264' in encoder_text
+        codec_args = (
+            ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '32']
+            if h264 else ['-c:v', 'mpeg4', '-q:v', '5']
+        )
+
+        # A tiny end-to-end MP4 smoke test verifies video encoding, AAC audio,
+        # muxing, and the same metadata probe used by real uploads.
+        with tempfile.TemporaryDirectory(prefix='pravinfxx-health-') as temp_dir:
+            test_file = Path(temp_dir) / 'render-health-test.mp4'
+            run([
+                'ffmpeg', '-y', '-v', 'error',
+                '-f', 'lavfi', '-i', 'color=c=black:s=160x284:r=24:d=0.75',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=0.75',
+                '-shortest', *codec_args, '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart',
+                str(test_file)
+            ])
+            test_duration, test_video = probe(test_file)
+            test_bytes = test_file.stat().st_size
+            if test_duration < 0.5 or not test_video or test_bytes < 1000:
+                raise RuntimeError('FFmpeg smoke test produced an invalid MP4.')
+
         return {
             'ok': True,
             'ffmpeg': True,
             'ffmpeg_version': version_line,
-            'h264_encoder': 'libx264' in encoder_text
+            'h264_encoder': h264,
+            'mp4_render_test': True,
+            'test_duration_seconds': round(test_duration, 2),
+            'test_file_bytes': test_bytes
         }
     except Exception as exc:
-        return {'ok': False, 'ffmpeg': False, 'error': str(exc)[:500]}
+        return {'ok': False, 'ffmpeg': False, 'mp4_render_test': False, 'error': str(exc)[:700]}
+
+MAX_TOTAL_UPLOAD_BYTES = 400 * 1024 * 1024
+
+
+async def save_upload(upload: UploadFile, destination: Path, remaining_bytes: int) -> int:
+    written = 0
+    with destination.open('wb') as target:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > remaining_bytes:
+                target.close()
+                destination.unlink(missing_ok=True)
+                raise HTTPException(
+                    413,
+                    f'Total upload limit is {MAX_TOTAL_UPLOAD_BYTES // (1024 * 1024)} MB. '
+                    'Please use shorter/compressed clips.'
+                )
+            target.write(chunk)
+    await upload.close()
+    return written
+
 
 @app.post('/api/create')
 async def create_job(background_tasks: BackgroundTasks, clips: List[UploadFile]=File(...), music: UploadFile=File(...), aspect: str=Form('9:16'), quality: str=Form('1080p'), intensity: str=Form('medium')):
-    if not clips: raise HTTPException(400,'Upload at least one video clip.')
-    if aspect not in ['9:16','16:9','1:1']: raise HTTPException(400,'Unsupported aspect ratio.')
-    job_id=uuid.uuid4().hex[:12]; work=DATA/job_id; work.mkdir()
-    clip_paths=[]
-    for i,f in enumerate(clips):
-        ext=Path(f.filename or 'clip.mp4').suffix.lower() or '.mp4'
-        if ext not in ['.mp4','.mov','.m4v','.mkv','.webm','.avi']: raise HTTPException(400,'Unsupported video format.')
-        p=work/f'clip_{i:03d}{ext}'; p.write_bytes(await f.read()); clip_paths.append(p)
-    mext=Path(music.filename or 'music.mp3').suffix.lower() or '.mp3'
-    if mext not in ['.mp3','.wav','.m4a','.aac','.ogg','.flac']: raise HTTPException(400,'Unsupported audio format.')
-    music_path=work/f'music{mext}'; music_path.write_bytes(await music.read())
-    JOBS[job_id]={'status':'queued','progress':0,'message':'Queued for rendering'}
-    background_tasks.add_task(render_job,job_id,clip_paths,music_path,aspect,quality,intensity)
-    return {'job_id':job_id}
+    if not clips:
+        raise HTTPException(400, 'Upload at least one video clip.')
+    if aspect not in ['9:16', '16:9', '1:1']:
+        raise HTTPException(400, 'Unsupported aspect ratio.')
+    if quality not in ['1080p', '4k']:
+        raise HTTPException(400, 'Unsupported export quality.')
+    if intensity not in ['high', 'medium', 'low']:
+        raise HTTPException(400, 'Unsupported cut frequency.')
+
+    allowed_video = ['.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi']
+    allowed_audio = ['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac']
+    for upload in clips:
+        ext = Path(upload.filename or 'clip.mp4').suffix.lower()
+        if ext not in allowed_video:
+            raise HTTPException(400, f'Unsupported video format: {ext or "unknown"}')
+    mext = Path(music.filename or 'music.mp3').suffix.lower()
+    if mext not in allowed_audio:
+        raise HTTPException(400, f'Unsupported audio format: {mext or "unknown"}')
+
+    job_id = uuid.uuid4().hex[:12]
+    work = DATA / job_id
+    work.mkdir()
+    clip_paths = []
+    total_bytes = 0
+    try:
+        for i, upload in enumerate(clips):
+            ext = Path(upload.filename or 'clip.mp4').suffix.lower() or '.mp4'
+            path = work / f'clip_{i:03d}{ext}'
+            size = await save_upload(upload, path, MAX_TOTAL_UPLOAD_BYTES - total_bytes)
+            total_bytes += size
+            clip_paths.append(path)
+
+        music_path = work / f'music{mext}'
+        total_bytes += await save_upload(music, music_path, MAX_TOTAL_UPLOAD_BYTES - total_bytes)
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+    JOBS[job_id] = {
+        'status': 'queued',
+        'progress': 0,
+        'message': f'Queued {len(clip_paths)} video clip(s) for beat editing',
+        'upload_bytes': total_bytes
+    }
+    background_tasks.add_task(render_job, job_id, clip_paths, music_path, aspect, quality, intensity)
+    return {'job_id': job_id, 'clips_received': len(clip_paths), 'upload_bytes': total_bytes}
 
 @app.get('/api/status/{job_id}')
 def status(job_id:str):

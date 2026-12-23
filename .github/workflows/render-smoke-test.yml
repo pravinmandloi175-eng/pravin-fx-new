@@ -31,7 +31,7 @@ jobs:
           for attempt in $(seq 1 36); do
             code="$(curl --silent --show-error --output health.json --write-out '%{http_code}' "$BASE_URL/api/health" || true)"
             echo "Health attempt $attempt: HTTP $code"
-            if [ "$code" = "200" ] && jq -e '.ok == true and .ffmpeg == true and .mp4_render_test == true' health.json >/dev/null 2>&1; then
+            if [ "$code" = "200" ] && jq -e --arg expected "$GITHUB_SHA" '.ok == true and .ffmpeg == true and .mp4_render_test == true and .git_commit == $expected' health.json >/dev/null 2>&1; then
               cat health.json
               ready=1
               break

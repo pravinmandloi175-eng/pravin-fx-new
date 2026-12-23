@@ -193,6 +193,7 @@ def health():
             'ffmpeg_version': version_line,
             'h264_encoder': h264,
             'mp4_render_test': True,
+            'git_commit': os.getenv('RENDER_GIT_COMMIT', 'unknown'),
             'test_duration_seconds': round(test_duration, 2),
             'test_file_bytes': test_bytes
         }

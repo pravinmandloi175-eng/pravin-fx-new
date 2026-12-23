@@ -114,6 +114,11 @@ def render_job(job_id, clip_paths, music_path, aspect, quality, intensity):
         job.update(status='error',message=str(e)[-1800:])
 
 
+@app.get("/")
+def home():
+    return FileResponse(ROOT / "index.html")
+
+
 @app.get('/api/health')
 def health(): return {'ok':True,'ffmpeg':shutil.which('ffmpeg') is not None}
 

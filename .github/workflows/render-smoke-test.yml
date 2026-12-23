@@ -1,0 +1,149 @@
+name: Render end-to-end smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "main.py"
+      - "index.html"
+      - "requirements.txt"
+      - ".github/workflows/render-smoke-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  render-smoke-test:
+    name: Upload clips and render an MP4 on Render
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASE_URL: https://pravin-fx-new.onrender.com
+
+    steps:
+      - name: Wait for latest Render deploy and verify the MP4 engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          ready=0
+          for attempt in $(seq 1 36); do
+            code="$(curl --silent --show-error --output health.json --write-out '%{http_code}' "$BASE_URL/api/health" || true)"
+            echo "Health attempt $attempt: HTTP $code"
+            if [ "$code" = "200" ] && jq -e '.ok == true and .ffmpeg == true and .mp4_render_test == true' health.json >/dev/null 2>&1; then
+              cat health.json
+              ready=1
+              break
+            fi
+            cat health.json 2>/dev/null || true
+            sleep 10
+          done
+          if [ "$ready" != "1" ]; then
+            echo "Render health check did not pass."
+            exit 1
+          fi
+
+      - name: Verify the editor homepage
+        run: |
+          curl --fail --silent --show-error "$BASE_URL/" -o homepage.html
+          grep -q "PRAVIN" homepage.html
+          grep -q "GENERATE MY BEAT EDIT" homepage.html
+
+      - name: Generate two short test clips and a beat track
+        shell: bash
+        run: |
+          set -euo pipefail
+          ffmpeg -y -v error -f lavfi -i "testsrc2=size=360x640:rate=24:duration=2" -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p clip-1.mp4
+          ffmpeg -y -v error -f lavfi -i "smptebars=size=360x640:rate=24:duration=2" -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p clip-2.mp4
+          python - <<'PY'
+          import math, struct, wave
+          sample_rate = 22050
+          duration = 4.0
+          samples = []
+          for n in range(int(sample_rate * duration)):
+              t = n / sample_rate
+              local = t % 0.5
+              base = 0.035 * math.sin(2 * math.pi * 440 * t)
+              if local < 0.14:
+                  envelope = math.exp(-local * 24.0)
+                  base += 0.78 * envelope * math.sin(2 * math.pi * 95 * t)
+              value = max(-1.0, min(1.0, base))
+              samples.append(struct.pack("<h", int(value * 32767)))
+          with wave.open("beat-track.wav", "wb") as output:
+              output.setnchannels(1)
+              output.setsampwidth(2)
+              output.setframerate(sample_rate)
+              output.writeframes(b"".join(samples))
+          PY
+
+      - name: Upload the test media to the live editor
+        id: create
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error \
+            -X POST "$BASE_URL/api/create" \
+            -F "clips=@clip-1.mp4" \
+            -F "clips=@clip-2.mp4" \
+            -F "music=@beat-track.wav" \
+            -F "aspect=9:16" \
+            -F "quality=1080p" \
+            -F "intensity=low" \
+            -o create-response.json
+          cat create-response.json
+          JOB_ID="$(jq -r '.job_id // empty' create-response.json)"
+          if [ -z "$JOB_ID" ]; then
+            echo "The API did not return a job_id."
+            exit 1
+          fi
+          echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for rendering to finish
+        env:
+          JOB_ID: ${{ steps.create.outputs.job_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          finished=0
+          for attempt in $(seq 1 240); do
+            curl --fail --silent --show-error "$BASE_URL/api/status/$JOB_ID" -o status.json
+            STATUS="$(jq -r '.status // "unknown"' status.json)"
+            PROGRESS="$(jq -r '.progress // 0' status.json)"
+            MESSAGE="$(jq -r '.message // ""' status.json)"
+            echo "Attempt $attempt · $STATUS · $PROGRESS% · $MESSAGE"
+            if [ "$STATUS" = "done" ]; then
+              cat status.json
+              finished=1
+              break
+            fi
+            if [ "$STATUS" = "error" ]; then
+              cat status.json
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$finished" != "1" ]; then
+            echo "Render did not finish within the test window."
+            cat status.json
+            exit 1
+          fi
+
+      - name: Download and inspect the rendered MP4
+        env:
+          JOB_ID: ${{ steps.create.outputs.job_id }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error "$BASE_URL/api/download/$JOB_ID" -o PRAVIN_FX_smoke_test.mp4
+          test -s PRAVIN_FX_smoke_test.mp4
+          ffprobe -v error -show_entries stream=codec_type,width,height -of json PRAVIN_FX_smoke_test.mp4 | tee output-probe.json
+          jq -e '[.streams[].codec_type] | index("video") != null and index("audio") != null' output-probe.json
+          echo "End-to-end Render MP4 test passed."
+
+      - name: Save the test MP4 as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pravin-fx-render-smoke-test
+          path: PRAVIN_FX_smoke_test.mp4
+          if-no-files-found: error
+          retention-days: 2

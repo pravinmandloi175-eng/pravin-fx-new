@@ -50,6 +50,11 @@ jobs:
           grep -q "PRAVIN" homepage.html
           grep -q "GENERATE MY BEAT EDIT" homepage.html
 
+      - name: Install FFmpeg on the GitHub test runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+
       - name: Generate two short test clips and a beat track
         shell: bash
         run: |

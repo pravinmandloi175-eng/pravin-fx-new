@@ -15,6 +15,7 @@ app = FastAPI(title='PRAVIN FX AI Beat Editor', version='1.0.0')
 app.add_middleware(CORSMiddleware, allow_origins=['*'], allow_methods=['*'], allow_headers=['*'])
 JOBS = {}
 LOCK = threading.Lock()
+RENDER_LOCK = threading.Lock()  # Keep FFmpeg renders from competing for the 512 MiB instance.
 
 
 def run(cmd):
@@ -90,6 +91,12 @@ def detect_beats(audio_path):
 
 
 def render_job(job_id, clip_paths, music_path, aspect, quality, intensity):
+    # A single concurrent FFmpeg render is safer on Render's 512 MiB free instance.
+    with RENDER_LOCK:
+        _render_job_impl(job_id, clip_paths, music_path, aspect, quality, intensity)
+
+
+def _render_job_impl(job_id, clip_paths, music_path, aspect, quality, intensity):
     job=JOBS[job_id]; work=DATA/job_id; out=work/'pravinfxx_beat_edit.mp4'
     try:
         job.update(status='analyzing',progress=5,message='Analyzing music beats…')
@@ -111,18 +118,20 @@ def render_job(job_id, clip_paths, music_path, aspect, quality, intensity):
         segments=[]; total=len(durations)
         base=2160 if quality=='4k' else 1080
         target_size=f'{base}:{base*16//9}' if aspect=='9:16' else (f'{base*16//9}:{base}' if aspect=='16:9' else f'{base}:{base}')
-        preset='veryfast' if quality=='1080p' else 'fast'
-        crf='20' if quality=='1080p' else '17'
+        # Limit encoder parallelism and use a low-memory preset. This is important on
+        # Render's 512 MiB free instance; ultrafast still produces H.264 MP4 output.
+        preset='ultrafast'
+        crf='22' if quality=='1080p' else '20'
         encoder_check = subprocess.run(
             [FFMPEG, '-hide_banner', '-encoders'],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         encoder_list = (encoder_check.stdout or '') + (encoder_check.stderr or '')
         if 'libx264' in encoder_list:
-            video_codec_args = ['-c:v', 'libx264', '-preset', preset, '-crf', crf]
+            video_codec_args = ['-c:v', 'libx264', '-preset', preset, '-crf', crf, '-threads', '1']
         else:
             # Compatibility fallback for bundled builds without the x264 encoder.
-            video_codec_args = ['-c:v', 'mpeg4', '-q:v', '4']
+            video_codec_args = ['-c:v', 'mpeg4', '-q:v', '4', '-threads', '1']
         for idx,dur in enumerate(durations):
             src=clip_paths[idx%len(clip_paths)]; srcdur=meta[idx%len(meta)]
             # Strong downbeats get a tasteful 0.65x slow-motion treatment.
@@ -133,7 +142,7 @@ def render_job(job_id, clip_paths, music_path, aspect, quality, intensity):
             start=random.uniform(0,max_start) if max_start>0 else 0
             seg=work/f'seg_{idx:04d}.mp4'; segments.append(seg)
             vf=f"setpts=PTS/{speed},scale={target_size}:force_original_aspect_ratio=increase,crop={target_size},fps=30,tpad=stop_mode=clone:stop_duration={dur+0.5},trim=duration={dur},setpts=PTS-STARTPTS"
-            run(['ffmpeg','-y','-v','error','-ss',f'{start:.3f}','-i',str(src),'-an','-vf',vf,'-t',f'{dur:.3f}',*video_codec_args,'-pix_fmt','yuv420p',str(seg)])
+            run(['ffmpeg','-y','-v','error','-filter_threads','1','-filter_complex_threads','1','-ss',f'{start:.3f}','-i',str(src),'-an','-vf',vf,'-t',f'{dur:.3f}',*video_codec_args,'-pix_fmt','yuv420p',str(seg)])
             job.update(progress=12+int(70*(idx+1)/total),message=f'Creating beat-synced clips {idx+1}/{total}…')
         concat=work/'concat.txt'
         concat.write_text('\n'.join("file '"+p.name+"'" for p in segments),encoding='utf-8')
